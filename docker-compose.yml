@@ -2,6 +2,8 @@ services:
   db:
     image: postgres:16-alpine
     environment:
+      # app 是镜像引导超级用户，仅用于执行 /docker-entrypoint-initdb.d 脚本；
+      # 应用连接池不使用它（见下方 PGROLE=ro_api）。
       POSTGRES_USER: app
       POSTGRES_PASSWORD: app
       POSTGRES_DB: demo
@@ -21,9 +23,15 @@ services:
       PGHOST: db
       PGPORT: "5432"
       PGDATABASE: demo
-      PGUSER: app
-      PGPASSWORD: app
+      # 连接池统一使用受限只读账号：非表属主、无 BYPASSRLS、仅 SELECT，
+      # orders 表的 RLS 策略对其强制生效。
+      PGROLE: ro_api
+      PGROLE_PASSWORD: ro_api
       POOL_SIZE: "4"
+      # 两组内置演示身份，格式 登录名:密码:服务端映射的客户号。
+      # 客户号不在请求里传递，只由服务端按凭证映射。
+      # 在 /docs 点右上角 Authorize 用 demo-a/pass-a 或 demo-b/pass-b 登录。
+      DEMO_IDENTITIES: "demo-a:pass-a:cust-a,demo-b:pass-b:cust-b"
     depends_on:
       db:
         condition: service_healthy

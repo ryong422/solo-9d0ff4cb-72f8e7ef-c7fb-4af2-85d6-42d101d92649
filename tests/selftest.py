@@ -25,6 +25,11 @@ import httpx
 BASE = os.environ.get("BASE_URL", "http://127.0.0.1:8000")
 POOL_SIZE = int(os.environ.get("POOL_SIZE", "4"))
 PSQL = os.environ.get("PSQL")  # 例如 postgresql://app:app@127.0.0.1:5432/demo
+# 两组演示身份（与 docker-compose.yml 的 DEMO_IDENTITIES 对应）。
+IDENTITIES = {
+    "a": ("demo-a", "pass-a", "cust-a", 3),  # 登录名, 密码, 客户号, 订单数
+    "b": ("demo-b", "pass-b", "cust-b", 2),
+}
 
 failures: list[str] = []
 
@@ -312,6 +317,116 @@ async def t_stress(client):
     print("  stress counters:", s["counters"])
 
 
+# ------------------------------------------------------ 客户订单隔离用例
+
+async def t_orders_auth(client):
+    """无身份 / 错误凭证不得访问订单；凭证映射出的客户号正确。"""
+    r = await client.post("/orders", json={})
+    check("orders-auth: no credentials -> 401",
+          r.status_code == 401, r.text)
+    check("orders-auth: 401 carries WWW-Authenticate",
+          r.headers.get("WWW-Authenticate", "").startswith("Basic"),
+          str(dict(r.headers)))
+    r = await client.post("/orders", auth=("demo-a", "wrong-password"),
+                          json={})
+    check("orders-auth: bad password -> 401", r.status_code == 401, r.text)
+    r = await client.get("/whoami", auth=("demo-b", "pass-b"))
+    check("orders-auth: whoami maps demo-b -> cust-b",
+          r.status_code == 200 and r.json()["customer_id"] == "cust-b",
+          r.text)
+
+
+async def t_orders_isolation(client):
+    """每个客户只能看到自己的订单；请求体伪造客户号无效；交错复用不串号。"""
+    async def fetch(login, password, payload=None):
+        return await client.post("/orders", auth=(login, password),
+                                 json=payload or {"limit": 100})
+
+    for key, (login, pw, cust, n) in IDENTITIES.items():
+        r = await fetch(login, pw)
+        check(f"orders-isolation({key}): 200", r.status_code == 200, r.text)
+        if r.status_code == 200:
+            d = r.json()
+            owners = {row["customer_id"] for row in d["rows"]}
+            check(f"orders-isolation({key}): only {n} own rows",
+                  d["customer_id"] == cust and owners == {cust}
+                  and len(d["rows"]) == n, str(d))
+
+    # 请求体里塞别人的客户号必须被忽略（授权只认服务端凭证映射）。
+    r = await fetch("demo-a", "pass-a",
+                    {"customer_id": "cust-b", "limit": 100})
+    owners = {row["customer_id"] for row in r.json().get("rows", [])}
+    check("orders-isolation: spoofed customer_id in body ignored",
+          r.status_code == 200 and owners == {"cust-a"}, r.text)
+
+    # 高频交错：两个客户轮流/并发借同一池连接，逐请求校验。
+    async def hit(i):
+        key = "a" if i % 2 == 0 else "b"
+        login, pw, cust, n = IDENTITIES[key]
+        r = await fetch(login, pw)
+        if r.status_code != 200:
+            return False
+        d = r.json()
+        return ({x["customer_id"] for x in d["rows"]} == {cust}
+                and len(d["rows"]) == n)
+
+    results = await asyncio.gather(*[hit(i) for i in range(40)])
+    check("orders-isolation: 40 interleaved requests all isolated",
+          all(results), f"{sum(results)}/40")
+
+
+async def t_orders_after_faults(client):
+    """先把池里每条连接都弄脏（查询超时 + 两类 SQL 报错 + 客户端断开），
+    再交错查询订单：清理/更换后的连接复用到另一客户时绝不串号。"""
+    # 打满并污染：4 个查询超时
+    await asyncio.gather(*[
+        client.post("/query/slow", json={
+            "delay_seconds": 10, "acquire_timeout": 10,
+            "query_timeout": 1}) for _ in range(POOL_SIZE)])
+    # 两类 SQL 报错
+    await client.post("/query/error", json={"mode": "autocommit"})
+    await client.post("/query/error", json={"mode": "transaction"})
+    # 一次客户端断开
+    t = asyncio.create_task(client.post("/query/slow", json={
+        "delay_seconds": 10, "acquire_timeout": 10, "query_timeout": 30}))
+    await asyncio.sleep(0.7)
+    t.cancel()
+    with suppress(asyncio.CancelledError):
+        await t
+    s = await wait_pool_idle(client)
+    check("orders-after-faults: pool recovered",
+          s["idle"] == POOL_SIZE and s["cleaning"] == 0, str(s))
+    c = s["counters"]
+    check("orders-after-faults: connections were sanitized",
+          c["recycled"] + c["replaced"] > 0, str(c))
+
+    # 故障之后，两个客户各查多轮，覆盖所有被清理过的连接。
+    async def hit(i):
+        key = "a" if i % 2 == 0 else "b"
+        login, pw, cust, n = IDENTITIES[key]
+        r = await client.post(
+            "/orders", auth=(login, pw), json={"limit": 100})
+        if r.status_code != 200:
+            return False
+        d = r.json()
+        return ({x["customer_id"] for x in d["rows"]} == {cust}
+                and len(d["rows"]) == n)
+
+    results = await asyncio.gather(*[hit(i) for i in range(24)])
+    check("orders-after-faults: 24 order requests all isolated",
+          all(results), f"{sum(results)}/24")
+
+    # 服务端核对：所有 ro_api 会话回到 idle，无残留事务。
+    idle_tx = server_count("AND state LIKE 'idle in transaction%'")
+    if idle_tx is not None:
+        check("orders-after-faults: no leftover transactions server-side",
+              idle_tx == 0, f"idle-in-tx={idle_tx}")
+    active = server_count("AND state = 'active'")
+    if active is not None:
+        check("orders-after-faults: no active query server-side",
+              active == 0, f"active={active}")
+
+
 # ---------------------------------------------------------------- 入口
 
 async def main() -> int:
@@ -336,6 +451,9 @@ async def main() -> int:
         await t_sql_error(client)
         await t_disconnect(client)
         await t_stress(client)
+        await t_orders_auth(client)
+        await t_orders_isolation(client)
+        await t_orders_after_faults(client)
     print()
     if failures:
         print(f"{len(failures)} FAILURE(S):")

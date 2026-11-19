@@ -18,6 +18,7 @@ import inspect
 import logging
 import time
 from dataclasses import dataclass
+from typing import Awaitable, Callable
 
 import psycopg
 from psycopg.pq import TransactionStatus
@@ -57,6 +58,11 @@ class PoolConfig:
     # （防止数据库重启后把已死的空闲连接借给请求）；None 表示从不验证
     checkout_verify_after: float | None = 10.0
     checkout_verify_timeout: float = 3.0
+    # 清理脏连接时需要复位并验证已清空的会话级自定义 GUC。
+    # 会话级 SET 不会被 ROLLBACK 清除，必须显式 RESET，否则像客户身份
+    # 这类设置可能随复用连接泄漏给下一个借用者。名称来自受信任的配置，
+    # 不接受外部输入，因此可直接拼入 RESET 语句。
+    reset_gucs: tuple[str, ...] = ()
 
 
 class AsyncPool:
@@ -82,6 +88,7 @@ class AsyncPool:
             "query_timeouts": 0,     # 查询执行超时次数
             "client_disconnects": 0,  # 查询期间客户端断开次数
             "sql_errors": 0,         # SQL 报错次数
+            "checkout_guard_rejected": 0,  # 借出前隔离/活性守卫拒绝次数
         }
 
     # ------------------------------------------------------------ 生命周期
@@ -104,7 +111,12 @@ class AsyncPool:
 
     # -------------------------------------------------------- 借出 / 归还
 
-    async def acquire(self, timeout: float | None) -> psycopg.AsyncConnection:
+    async def acquire(
+        self,
+        timeout: float | None,
+        checkout_guard: Callable[[psycopg.AsyncConnection], Awaitable[bool]]
+        | None = None,
+    ) -> psycopg.AsyncConnection:
         """从池中取一条连接。
 
         在 `timeout` 秒内没有可用连接则抛出 AcquireTimeoutError
@@ -113,17 +125,47 @@ class AsyncPool:
 
         借出前如发现连接已死，或空闲时间过长且 SELECT 1 验证失败，
         则将其转入清理/更换并继续等下一条，不会把坏连接交给调用方。
+
+        `checkout_guard`（如提供）在连接通过常规检查后再执行一次调用方
+        自定义的借出前验证（如订单服务要求确认会话上没有残留客户身份）。
+        守卫返回 False 的连接按脏连接送清理/更换，绝不交给调用方，
+        调用方在剩余超时预算内继续等下一条；所有候选都不过关则按等连接
+        超时处理——“无法确认隔离状态的连接不得交付”。
         """
         deadline = None if timeout is None else time.monotonic() + timeout
         while True:
             conn, idle_since = await self._take_idle(deadline)
-            if await self._verify_checkout(conn, idle_since):
-                return conn
-            # 验证失败：连接已按脏连接送清理/更换，在剩余预算内重试
-            if deadline is not None and time.monotonic() >= deadline:
-                self.counters["acquire_timeouts"] += 1
-                raise AcquireTimeoutError(
-                    f"no connection available within {timeout}s")
+            if not await self._verify_checkout(conn, idle_since):
+                # 验证失败：连接已按脏连接送清理/更换，在剩余预算内重试
+                if deadline is not None and time.monotonic() >= deadline:
+                    self.counters["acquire_timeouts"] += 1
+                    raise AcquireTimeoutError(
+                        f"no connection available within {timeout}s")
+                continue
+            if checkout_guard is not None and not await self._run_guard(
+                conn, checkout_guard
+            ):
+                self.counters["checkout_guard_rejected"] += 1
+                if deadline is not None and time.monotonic() >= deadline:
+                    self.counters["acquire_timeouts"] += 1
+                    raise AcquireTimeoutError(
+                        f"no trusted connection available within {timeout}s")
+                continue
+            return conn
+
+    async def _run_guard(self, conn, guard) -> bool:
+        try:
+            ok = await guard(conn)
+        except Exception:
+            logger.warning("checkout guard raised; recycling connection",
+                           exc_info=True)
+            ok = False
+        if ok:
+            # 守卫本身可能改变了事务状态，再做一次本地状态检查兜底。
+            ok = self._looks_clean(conn)
+        if not ok:
+            await self.release(conn, dirty=True)
+        return ok
 
     async def _take_idle(
         self, deadline: float | None
@@ -277,6 +319,21 @@ class AsyncPool:
         status = conn.info.transaction_status
         if status in (TransactionStatus.INTRANS, TransactionStatus.INERROR):
             await conn.rollback()
+        # 2.5) 复位会话级自定义 GUC（如客户身份）。会话级 SET 不随
+        #      ROLLBACK 清除，必须显式 RESET；复位后还要读回确认，
+        #      读回仍非空说明会话不可信，返回 False 触发更换。
+        if self.cfg.reset_gucs:
+            async with conn.cursor() as cur:
+                for name in self.cfg.reset_gucs:
+                    await cur.execute(f"RESET {name}")
+                for name in self.cfg.reset_gucs:
+                    await cur.execute(
+                        "SELECT current_setting(%s, true)", (name,))
+                    if (await cur.fetchone())[0]:
+                        logger.error(
+                            "GUC %s still set after RESET; "
+                            "connection untrusted", name)
+                        return False
         # 3) 验证会话可用且处于空闲。
         async with conn.cursor() as cur:
             await cur.execute("SELECT 1")
